@@ -1,0 +1,4 @@
+discord.py>=2.3.2,<3.0.0
+mcstatus>=13.0.0
+dnspython>=2.6.0
+python-dotenv>=1.0.0
