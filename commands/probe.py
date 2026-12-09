@@ -14,17 +14,30 @@ class ProbeCog(commands.Cog):
         self.active_probes: dict[int, dict] = {}
 
     @staticmethod
-    def _chap_to_profile(chap: int) -> tuple[int, float]:
-        """chap (1..1000) মানকে (batch_concurrency, burst_delay) প্রোফাইলে রূপান্তর করে।"""
+    def _mode_profile(chap: int, mode: str) -> tuple[int, float]:
+        """chap (1..1000) এবং mode অনুযায়ী (concurrency, burst_delay) প্রোফাইল তৈরি করে।"""
         clamped = max(1, min(1000, chap))
-        ratio = (clamped - 1) / 999.0  # 0.0 (chap=1) থেকে 1.0 (chap=1000)
+        ratio = (clamped - 1) / 999.0
 
-        # chap=1 হলে হালকা (concurrency=1), chap=1000 হলে সর্বোচ্চ নিরাপদ ব্যাচ (concurrency=25)
+        if mode == "audit":
+            concurrency = max(1, min(4, round(1 + ratio * 3)))
+            delay = round(2.5 - ratio * 1.5, 3)
+            return concurrency, max(1.0, delay)
+
+        if mode == "steady":
+            concurrency = max(1, min(10, round(1 + ratio * 9)))
+            delay = round(1.5 - ratio * 1.1, 3)
+            return concurrency, max(0.4, delay)
+
+        if mode == "spike":
+            concurrency = max(2, min(25, round(2 + ratio * 23)))
+            delay = round(1.2 - ratio * 1.0, 3)
+            return concurrency, max(0.2, delay)
+
+        # ডিফল্ট: burst
         concurrency = max(1, round(1 + ratio * 24))
-
-        # chap=1 হলে 2.0s বিরতি, chap=1000 হলে 0.05s দ্রুত ব্যাচ
-        burst_delay = round(2.0 - ratio * 1.95, 3)
-        return concurrency, max(0.05, burst_delay)
+        delay = round(2.0 - ratio * 1.95, 3)
+        return concurrency, max(0.05, delay)
 
     async def _single_probe_attempt(self, address: str, owner_authorized: bool) -> tuple[bool, float]:
         start = time.perf_counter()
@@ -54,18 +67,21 @@ class ProbeCog(commands.Cog):
         address: str,
         duration: int,
         chap: int,
+        mode: str,
         owner_authorized: bool,
     ) -> dict:
-        concurrency, burst_delay = self._chap_to_profile(chap)
+        base_concurrency, base_delay = self._mode_profile(chap, mode)
         latencies: list[float] = []
         success = 0
         failures = 0
         stopped_early = False
+        step = 0
         deadline = time.monotonic() + duration
 
         entry = {
             "address": address,
             "chap": chap,
+            "mode": mode,
             "started_at": time.monotonic(),
             "stats": {
                 "total": 0,
@@ -84,9 +100,18 @@ class ProbeCog(commands.Cog):
                     stopped_early = True
                     break
 
+                step += 1
+                if mode == "spike":
+                    is_spike = (step % 3 == 0)
+                    current_concurrency = base_concurrency if is_spike else max(1, base_concurrency // 4)
+                    current_delay = min(0.1, base_delay) if is_spike else max(0.8, base_delay * 2.0)
+                else:
+                    current_concurrency = base_concurrency
+                    current_delay = base_delay
+
                 tasks = [
                     self._single_probe_attempt(address=address, owner_authorized=owner_authorized)
-                    for _ in range(concurrency)
+                    for _ in range(current_concurrency)
                 ]
                 results = await asyncio.gather(*tasks)
 
@@ -114,7 +139,7 @@ class ProbeCog(commands.Cog):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                await asyncio.sleep(min(burst_delay, remaining))
+                await asyncio.sleep(min(current_delay, remaining))
 
         except asyncio.CancelledError:
             stopped_early = True
@@ -144,18 +169,28 @@ class ProbeCog(commands.Cog):
 
         return final_stats
 
-    @app_commands.command(name="probe_start", description="১ থেকে ১০০০ চাপের মাত্রায় সার্ভার প্রোব শুরু করুন")
+    @app_commands.command(name="probe_start", description="চাপ (chap) ও মোড দিয়ে সার্ভার প্রোব শুরু করুন")
     @app_commands.describe(
         address="সার্ভারের IP বা ডোমেইন অ্যাড্রেস",
         chap="চাপের পরিমাণ (১ থেকে ১০০০)",
+        mode="প্রোব মোড: burst, steady, spike, অথবা audit",
         duration="মোট সময় (সেকেন্ডে, ১–৬০)",
         owner_authorized="ওনার অনুমোদন অপশন",
+    )
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="burst (চাপ ব্যাচ)", value="burst"),
+            app_commands.Choice(name="steady (স্থির ল্যাটেন্সি)", value="steady"),
+            app_commands.Choice(name="spike (হঠাৎ ধাক্কা)", value="spike"),
+            app_commands.Choice(name="audit (হালকা চেক)", value="audit"),
+        ]
     )
     async def probe_start_command(
         self,
         interaction: discord.Interaction,
         address: str,
-        chap: int = 250,
+        chap: int = 500,
+        mode: str = "burst",
         duration: int = 15,
         owner_authorized: bool = True,
     ) -> None:
@@ -191,13 +226,14 @@ class ProbeCog(commands.Cog):
 
         await interaction.response.defer()
 
-        concurrency, burst_delay = self._chap_to_profile(chap)
+        concurrency, burst_delay = self._mode_profile(chap, mode)
         task = asyncio.create_task(
             self._run_probe(
                 channel_id=channel_id,
                 address=address,
                 duration=duration,
                 chap=chap,
+                mode=mode,
                 owner_authorized=owner_authorized,
             )
         )
@@ -209,8 +245,9 @@ class ProbeCog(commands.Cog):
             status_txt = "মাঝপথে থামানো হয়েছে" if stats.get("stopped_early") else "সম্পন্ন হয়েছে"
             summary = (
                 f"**Target:** `{address}`\n"
-                f"**chap (1-1000):** `{chap}` (Batch: `{concurrency}`, Delay: `{burst_delay:.3f}s`)\n"
-                f"**Duration:** `{duration}s` | **owner_authorized:** `{owner_authorized}`\n"
+                f"**Mode:** `{mode}` | **chap (1-1000):** `{chap}`\n"
+                f"**Profile:** Batch `{concurrency}`, Base Delay `{burst_delay:.3f}s`, Duration `{duration}s`\n"
+                f"**owner_authorized:** `{owner_authorized}`\n"
                 f"**Total Attempts:** `{stats['total']}` (OK: `{stats['success']}`, Fail: `{stats['failures']}`)\n"
                 f"**Fail / Timeout Rate:** `{stats['fail_rate']:.1f}%`\n"
                 f"**Latency (Avg / Max):** `{stats['avg_ms']:.1f}ms` / `{stats['max_ms']:.1f}ms`\n"
@@ -262,8 +299,8 @@ class ProbeCog(commands.Cog):
         details = []
         if address:
             details.append(f"**Target:** `{address}`")
-        if entry and "chap" in entry:
-            details.append(f"**chap:** `{entry['chap']}`")
+        if entry and "mode" in entry:
+            details.append(f"**Mode / chap:** `{entry['mode']}` / `{entry.get('chap', '-')}`")
         if stats:
             details.append(
                 f"**Attempts So Far:** `{stats['total']}` (OK: `{stats['success']}`, Fail: `{stats['failures']}`)"
