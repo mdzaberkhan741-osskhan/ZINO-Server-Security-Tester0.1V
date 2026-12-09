@@ -12,7 +12,7 @@ class AdminCog(commands.Cog):
         self.bot = bot
 
     @app_commands.command(name="bot_on", description="মনিটরিং ফিচার চালু করুন")
-    async def bot_on_command(self, interaction: discord.Interaction) -> None:
+    async def monitoring_on_command(self, interaction: discord.Interaction) -> None:
         allowed, msg = security_manager.check_rate_limit(interaction.user.id)
         if not allowed:
             await interaction.response.send_message(embed=warning_embed("Rate Limit", msg or ""), ephemeral=True)
@@ -31,7 +31,7 @@ class AdminCog(commands.Cog):
         )
 
     @app_commands.command(name="bot_off", description="মনিটরিং বন্ধ ও চলমান প্রোব থামান (বট অনলাইন থাকবে)")
-    async def bot_off_command(self, interaction: discord.Interaction) -> None:
+    async def monitoring_off_command(self, interaction: discord.Interaction) -> None:
         allowed, msg = security_manager.check_rate_limit(interaction.user.id)
         if not allowed:
             await interaction.response.send_message(embed=warning_embed("Rate Limit", msg or ""), ephemeral=True)
@@ -50,7 +50,7 @@ class AdminCog(commands.Cog):
         )
 
     @app_commands.command(name="bot_status", description="বট ও মনিটরিংয়ের বর্তমান অবস্থা দেখুন")
-    async def bot_status_command(self, interaction: discord.Interaction) -> None:
+    async def monitoring_status_command(self, interaction: discord.Interaction) -> None:
         allowed, msg = security_manager.check_rate_limit(interaction.user.id)
         if not allowed:
             await interaction.response.send_message(embed=warning_embed("Rate Limit", msg or ""), ephemeral=True)
