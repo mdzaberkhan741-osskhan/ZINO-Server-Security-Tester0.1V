@@ -1,3 +1,5 @@
+import asyncio
+import time
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -9,17 +11,151 @@ from utils.security import security_manager
 class ProbeCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self.active_probes: dict[int, dict] = {}
 
-    @app_commands.command(name="probe_start", description="সরাসরি সার্ভার প্রোব শুরু করুন")
+    @staticmethod
+    def _chap_to_profile(chap: int) -> tuple[int, float]:
+        """chap (1..1000) মানকে (batch_concurrency, burst_delay) প্রোফাইলে রূপান্তর করে।"""
+        clamped = max(1, min(1000, chap))
+        ratio = (clamped - 1) / 999.0  # 0.0 (chap=1) থেকে 1.0 (chap=1000)
+
+        # chap=1 হলে হালকা (concurrency=1), chap=1000 হলে সর্বোচ্চ নিরাপদ ব্যাচ (concurrency=25)
+        concurrency = max(1, round(1 + ratio * 24))
+
+        # chap=1 হলে 2.0s বিরতি, chap=1000 হলে 0.05s দ্রুত ব্যাচ
+        burst_delay = round(2.0 - ratio * 1.95, 3)
+        return concurrency, max(0.05, burst_delay)
+
+    async def _single_probe_attempt(self, address: str, owner_authorized: bool) -> tuple[bool, float]:
+        start = time.perf_counter()
+        try:
+            if hasattr(security_manager, "heavy_check"):
+                ok = await security_manager.heavy_check(address, owner_authorized=owner_authorized)
+            elif hasattr(security_manager, "light_check"):
+                ok = await security_manager.light_check(address, owner_authorized=owner_authorized)
+            elif hasattr(security_manager, "start_probe"):
+                await security_manager.start_probe(
+                    address=address,
+                    duration=1,
+                    owner_authorized=owner_authorized,
+                )
+                ok = True
+            else:
+                ok = False
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            return ok, elapsed_ms
+        except Exception:
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            return False, elapsed_ms
+
+    async def _run_probe(
+        self,
+        channel_id: int,
+        address: str,
+        duration: int,
+        chap: int,
+        owner_authorized: bool,
+    ) -> dict:
+        concurrency, burst_delay = self._chap_to_profile(chap)
+        latencies: list[float] = []
+        success = 0
+        failures = 0
+        stopped_early = False
+        deadline = time.monotonic() + duration
+
+        entry = {
+            "address": address,
+            "chap": chap,
+            "started_at": time.monotonic(),
+            "stats": {
+                "total": 0,
+                "success": 0,
+                "failures": 0,
+                "avg_ms": 0.0,
+                "max_ms": 0.0,
+                "fail_rate": 0.0,
+            },
+        }
+        self.active_probes[channel_id] = entry
+
+        try:
+            while time.monotonic() < deadline:
+                if hasattr(security_manager, "monitoring_enabled") and not security_manager.monitoring_enabled:
+                    stopped_early = True
+                    break
+
+                tasks = [
+                    self._single_probe_attempt(address=address, owner_authorized=owner_authorized)
+                    for _ in range(concurrency)
+                ]
+                results = await asyncio.gather(*tasks)
+
+                for ok, ms in results:
+                    if ok:
+                        success += 1
+                        latencies.append(ms)
+                    else:
+                        failures += 1
+
+                total = success + failures
+                avg_ms = sum(latencies) / len(latencies) if latencies else 0.0
+                max_ms = max(latencies) if latencies else 0.0
+                fail_rate = (failures / total * 100.0) if total > 0 else 0.0
+
+                entry["stats"] = {
+                    "total": total,
+                    "success": success,
+                    "failures": failures,
+                    "avg_ms": avg_ms,
+                    "max_ms": max_ms,
+                    "fail_rate": fail_rate,
+                }
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(burst_delay, remaining))
+
+        except asyncio.CancelledError:
+            stopped_early = True
+            raise
+        finally:
+            total = success + failures
+            avg_ms = sum(latencies) / len(latencies) if latencies else 0.0
+            max_ms = max(latencies) if latencies else 0.0
+            fail_rate = (failures / total * 100.0) if total > 0 else 0.0
+
+            final_stats = {
+                "total": total,
+                "success": success,
+                "failures": failures,
+                "avg_ms": avg_ms,
+                "max_ms": max_ms,
+                "fail_rate": fail_rate,
+                "stopped_early": stopped_early,
+            }
+            entry["stats"] = final_stats
+            if hasattr(security_manager, "emergency_stop_probe"):
+                try:
+                    await security_manager.emergency_stop_probe()
+                except Exception:
+                    pass
+            self.active_probes.pop(channel_id, None)
+
+        return final_stats
+
+    @app_commands.command(name="probe_start", description="১ থেকে ১০০০ চাপের মাত্রায় সার্ভার প্রোব শুরু করুন")
     @app_commands.describe(
-        address="সার্ভারের IP বা ডোমেইন অ্যাড্রেস (যেমন play.example.com)",
-        duration="প্রোব কত সময় চলবে (সেকেন্ডে, যেমন 15 বা 30)",
-        owner_authorized="ওনার অনুমোদন অপশন (সরাসরি শুরুর জন্য True দিন)",
+        address="সার্ভারের IP বা ডোমেইন অ্যাড্রেস",
+        chap="চাপের পরিমাণ (১ থেকে ১০০০)",
+        duration="মোট সময় (সেকেন্ডে, ১–৬০)",
+        owner_authorized="ওনার অনুমোদন অপশন",
     )
     async def probe_start_command(
         self,
         interaction: discord.Interaction,
         address: str,
+        chap: int = 250,
         duration: int = 15,
         owner_authorized: bool = True,
     ) -> None:
@@ -31,39 +167,111 @@ class ProbeCog(commands.Cog):
             )
             return
 
-        if duration < 1 or duration > 300:
+        if chap < 1 or chap > 1000:
             await interaction.response.send_message(
-                embed=error_embed("INVALID DURATION", "Duration ১ থেকে ৩০০ সেকেন্ডের মধ্যে হতে হবে।"),
+                embed=error_embed("INVALID CHAP", "চাপের পরিমাণ (chap) অবশ্যই ১ থেকে ১০০০-এর মধ্যে হতে হবে।"),
                 ephemeral=True,
             )
             return
 
-        # এখানে ড্যাশবোর্ড বা অতিরিক্ত কোনো আটকে রাখা শর্ত নেই—কমান্ড দিলেই সরাসরি প্রোব চালু হবে
+        if duration < 1 or duration > 60:
+            await interaction.response.send_message(
+                embed=error_embed("INVALID DURATION", "Duration ১ থেকে ৬০ সেকেন্ডের মধ্যে রাখুন।"),
+                ephemeral=True,
+            )
+            return
+
+        channel_id = interaction.channel_id or 0
+        if channel_id in self.active_probes:
+            await interaction.response.send_message(
+                embed=warning_embed("PROBE RUNNING", "এই চ্যানেলে ইতিমধ্যে একটি প্রোব চলছে। আগে `/probe_stop` দিন।"),
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.defer()
 
-        try:
-            # তোমার প্রজেক্টে প্রোব শুরুর যে মেথড/ফাংশন আছে, এখানে সেটা কল করো
-            # উদাহরণ: await security_manager.start_probe(address=address, duration=duration, owner_authorized=owner_authorized)
-            if hasattr(security_manager, "start_probe"):
-                await security_manager.start_probe(
-                    address=address,
-                    duration=duration,
-                    owner_authorized=owner_authorized,
-                )
+        concurrency, burst_delay = self._chap_to_profile(chap)
+        task = asyncio.create_task(
+            self._run_probe(
+                channel_id=channel_id,
+                address=address,
+                duration=duration,
+                chap=chap,
+                owner_authorized=owner_authorized,
+            )
+        )
+        if channel_id in self.active_probes:
+            self.active_probes[channel_id]["task"] = task
 
+        try:
+            stats = await task
+            status_txt = "মাঝপথে থামানো হয়েছে" if stats.get("stopped_early") else "সম্পন্ন হয়েছে"
+            summary = (
+                f"**Target:** `{address}`\n"
+                f"**chap (1-1000):** `{chap}` (Batch: `{concurrency}`, Delay: `{burst_delay:.3f}s`)\n"
+                f"**Duration:** `{duration}s` | **owner_authorized:** `{owner_authorized}`\n"
+                f"**Total Attempts:** `{stats['total']}` (OK: `{stats['success']}`, Fail: `{stats['failures']}`)\n"
+                f"**Fail / Timeout Rate:** `{stats['fail_rate']:.1f}%`\n"
+                f"**Latency (Avg / Max):** `{stats['avg_ms']:.1f}ms` / `{stats['max_ms']:.1f}ms`\n"
+                f"**Status:** {status_txt}"
+            )
+            await interaction.followup.send(embed=info_embed("PROBE RESULT", summary))
+        except asyncio.CancelledError:
             await interaction.followup.send(
-                embed=info_embed(
-                    "PROBE STARTED",
-                    f"**Target:** `{address}`\n"
-                    f"**Duration:** `{duration}s`\n"
-                    f"**owner_authorized:** `{owner_authorized}`\n"
-                    f"**Status:** সরাসরি প্রোব শুরু হয়েছে।",
-                )
+                embed=warning_embed("PROBE STOPPED", f"`{address}`-এর প্রোব `/probe_stop` দিয়ে বন্ধ করা হয়েছে।")
             )
         except Exception as exc:
             await interaction.followup.send(
-                embed=error_embed("PROBE ERROR", f"প্রোব চালু করতে সমস্যা হয়েছে: `{exc}`")
+                embed=error_embed("PROBE ERROR", f"প্রোব চালাতে সমস্যা হয়েছে: `{exc}`")
             )
+
+    @app_commands.command(name="probe_stop", description="চলমান প্রোব সাথে সাথে থামান")
+    async def probe_stop_command(self, interaction: discord.Interaction) -> None:
+        allowed, msg = security_manager.check_rate_limit(interaction.user.id)
+        if not allowed:
+            await interaction.response.send_message(
+                embed=warning_embed("Rate Limit", msg or ""),
+                ephemeral=True,
+            )
+            return
+
+        channel_id = interaction.channel_id or 0
+        entry = self.active_probes.get(channel_id)
+
+        task = entry.get("task") if entry else None
+        address = entry.get("address") if entry else None
+        stats = entry.get("stats") if entry else None
+
+        if task and not task.done():
+            task.cancel()
+
+        if hasattr(security_manager, "emergency_stop_probe"):
+            try:
+                await security_manager.emergency_stop_probe()
+            except Exception:
+                pass
+
+        if not entry and not (hasattr(security_manager, "active_probe") and security_manager.active_probe):
+            await interaction.response.send_message(
+                embed=warning_embed("NO ACTIVE PROBE", "এই চ্যানেলে বর্তমানে কোনো প্রোব চলছে না।"),
+                ephemeral=True,
+            )
+            return
+
+        details = []
+        if address:
+            details.append(f"**Target:** `{address}`")
+        if entry and "chap" in entry:
+            details.append(f"**chap:** `{entry['chap']}`")
+        if stats:
+            details.append(
+                f"**Attempts So Far:** `{stats['total']}` (OK: `{stats['success']}`, Fail: `{stats['failures']}`)"
+            )
+            details.append(f"**Latency (Avg / Max):** `{stats['avg_ms']:.1f}ms` / `{stats['max_ms']:.1f}ms`")
+        details.append("**Status:** প্রোব বন্ধ করা হয়েছে।")
+
+        await interaction.response.send_message(embed=info_embed("PROBE STOPPED", "\n".join(details)))
 
 
 async def setup(bot: commands.Bot) -> None:
